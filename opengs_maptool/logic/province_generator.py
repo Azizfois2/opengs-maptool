@@ -1,64 +1,81 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING
+
+from opengs_maptool.models.project import Project
 if TYPE_CHECKING:
-    from opengs_maptool.context import LimitedTaskContext
+    from opengs_maptool.context import ApplicationContext
 
 import opengs_maptool.config as config
 import numpy as np
+from numpy.typing import NDArray
+from typing import Any
 from PIL import Image
 from scipy.ndimage import label as ndlabel
 from opengs_maptool.controllers.progress_controller import ProgressController
 from opengs_maptool.logic.numb_gen import NumberSeries
 from opengs_maptool.logic.utils import (
-    clear_used_colors, color_from_id, create_region_map,
+    clear_used_colors, color_from_id, create_region_map, region_windows,
 )
+import opengs_maptool.logic.datastructure as ds
 from opengs_maptool.simple_types import TabName
 
 
-def generate_province_map(task_ctx: LimitedTaskContext, progress_controller: ProgressController) -> tuple[Image.Image, list[dict]] | tuple[None, None]:
+def generate_province_map(
+        task_ctx: ApplicationContext, progress_controller: ProgressController
+    ) -> tuple[ds.ProvinceImage, list[ds.RegionMetadata]] | tuple[None, None]:
+    """
+    Raises:
+        NumberSeriesExhaustedError: Raised when the NumberSeries for province IDs is exhausted.
+    """
     # Safety check matching the button setEnabled condition
-    if not task_ctx.project.can_province_image_be_generated():
+    if not task_ctx.project.can_province_image_be_generated(task_ctx, ignore_locked=True):
         return None, None
 
-    # Define phases weighted according to expected workload relative distribution
-    phase1 = progress_controller.add_phase(step_weight= 20, msg="Setup data & masks")
+    # Define phases weighted according to expected workload relative distribution.
+    # Measured on the bundled example project (2480x1748, 1200 territories,
+    # 2400 provinces): province generation 29.4s, lakes 0.6s, distribution 0.2s,
+    # image building 0.5s. These weights follow that split so the bar advances
+    # roughly linearly in time.
+    phase1 = progress_controller.add_phase(step_weight=  5, msg="Setup data & masks")
     phase2 = progress_controller.add_phase(step_weight= 10, msg="Distribution calculation")
-    phase3 = progress_controller.add_phase(step_weight= 50, msg="Lake processing")
-    phase4 = progress_controller.add_phase(step_weight=820, msg="Province generation")
-    phase5 = progress_controller.add_phase(step_weight= 80, msg="Image building & terrain assignment")
+    phase3 = progress_controller.add_phase(step_weight= 25, msg="Lake processing")
+    phase4 = progress_controller.add_phase(step_weight=880, msg="Province generation")
+    phase5 = progress_controller.add_phase(step_weight= 60, msg="Image building & terrain assignment")
     phase6 = progress_controller.add_phase(step_weight= 20, msg="Finalizing")
 
     with progress_controller.execute_phase(phase1):
         project = task_ctx.project
         clear_used_colors()
 
-        territory_pmap = project.territory_pmap
-        territory_data = project.territory_data
-        masks = project.cached_masks
-        density_arr = np.array(project.density_image)
+        # See can check above for type hints
+        territory_pmap: ds.RegionPixelMap = project.territory_pmap
+        territory_data: list[ds.RegionMetadata] = project.territory_data
+        masks: ds.Masks = project.cached_masks
+        density_arr: NDArray[Any] = np.array(project.density_image)
+
         density_strength = project.province_density_strength / 10.0
         exclude_ocean_density = project.province_exclude_ocean
-        jagged_land = project.province_jagged_land
-        jagged_ocean = project.province_jagged_ocean
-        map_h, map_w = masks["map_h"], masks["map_w"]
+        jagged_land_strength = project.province_jagged_land_amplitude / 100.0
+        jagged_ocean_strength = project.province_jagged_ocean_amplitude / 100.0
+        map_h, map_w = masks.map_h, masks.map_w
 
         total_land_provs = project.land_province_density
         total_ocean_provs = project.oceanic_province_density
-        lake_mask = masks.get("lake_mask")
+        lake_mask = masks.lake_mask
 
         # Reset province_ids from any previous generation
         for d in territory_data:
-            d["province_ids"] = []
+            d.province_ids = []
 
         # Separate territories by type
-        land_terrs = [d for d in territory_data if d["territory_type"] == "land"]
-        ocean_terrs = [d for d in territory_data if d["territory_type"] == "ocean"]
+        land_terrs = [d for d in territory_data if d.territory_type == ds.RegionType.LAND]
+        ocean_terrs = [d for d in territory_data if d.territory_type == ds.RegionType.OCEAN]
 
         # Build set of ocean territory indices for density exclusion
         ocean_terr_indices = set()
         if exclude_ocean_density:
             for d in ocean_terrs:
-                ocean_terr_indices.add(d["_pmap_index"])
+                ocean_terr_indices.add(d._pmap_index)
 
         series = NumberSeries(
             config.PROVINCE_ID_PREFIX,
@@ -67,14 +84,14 @@ def generate_province_map(task_ctx: LimitedTaskContext, progress_controller: Pro
         )
 
         province_pmap = np.full((map_h, map_w), -1, np.int32)
-        all_metadata = []
+        all_metadata: list[ds.RegionMetadata] = []
         start_index = 0
-        boundary_mask = masks.get("boundary_mask")
+        boundary_mask = masks.boundary_mask
         if boundary_mask is None:
             boundary_mask = np.zeros((map_h, map_w), dtype=bool)
 
         # Build territory lookup by _pmap_index
-        terr_by_index = {d["_pmap_index"]: d for d in territory_data}
+        terr_by_index = {d._pmap_index: d for d in territory_data}
 
     with progress_controller.execute_phase(phase2) as sub_progress2:
         count_phase = sub_progress2.add_phase(step_weight=100)
@@ -86,19 +103,31 @@ def generate_province_map(task_ctx: LimitedTaskContext, progress_controller: Pro
         with sub_progress2.execute_phase(count_phase):
             # Count pixels per territory for proportional distribution
             unique, counts = np.unique(
-                territory_pmap[territory_pmap >= 0], return_counts=True)
-            pixel_counts = dict(zip(unique.tolist(), counts.tolist()))
+                territory_pmap[territory_pmap >= 0], return_counts=True
+            )
+            pixel_counts: ds.RegionIdToPixelCounts = dict(zip(unique.tolist(), counts.tolist()))
 
         with sub_progress2.execute_phase(compute_phase) as compute_progress:
-            # Compute average density weight per territory (darker = higher weight)
-            density_weights = {}
+            # Compute average density weight per territory (darker = higher weight).
+            # One vectorised pass over the map; comparing the whole map against
+            # every territory index in a loop was ~20% of this phase on big maps.
+            flat_idx = territory_pmap.ravel()
+            valid = flat_idx >= 0
+            idx_flat = flat_idx[valid]
+            dens = density_arr if density_arr.ndim == 2 else density_arr.mean(axis=2)
+            dens_flat = dens.ravel()[valid]
+            pixel_sums = np.bincount(idx_flat, weights=dens_flat, minlength=unique[-1] + 1)
+            pixel_n = np.bincount(idx_flat, minlength=unique[-1] + 1)
+
+            density_weights = dict[int, float]()
             for idx in compute_progress.track_iteration(unique):
-                if int(idx) in ocean_terr_indices:
-                    density_weights[int(idx)] = 1.0
-                else:
-                    terr_mask = territory_pmap == idx
-                    mean_val = density_arr[terr_mask].mean()
-                    density_weights[int(idx)] = (256.0 - mean_val) ** density_strength
+                idx = int(idx)
+                if idx in ocean_terr_indices:
+                    density_weights[idx] = 1.0
+                    continue
+                n = pixel_n[idx]
+                mean_val = (pixel_sums[idx] / n) if n else 0.0
+                density_weights[idx] = (256.0 - mean_val) ** density_strength
 
         with sub_progress2.execute_phase(land_phase) as land_progress:
             land_alloc = _distribute(
@@ -122,76 +151,110 @@ def generate_province_map(task_ctx: LimitedTaskContext, progress_controller: Pro
             for comp_id in sub_progress3.track_iteration(range(1, num_lakes + 1)):
                 comp_mask = labeled == comp_id
                 rid = series.get_id()
-                if rid is None:
-                    continue
-                r, g, b = color_from_id(start_index, "lake")
+                r, g, b = color_from_id(start_index, ds.RegionType.LAKE)
                 ys, xs = np.where(comp_mask)
                 cx, cy = int(round(xs.mean())), int(round(ys.mean()))
                 terr_idx = int(territory_pmap[cy, cx])
                 terr = terr_by_index.get(terr_idx)
-                tid = terr["territory_id"] if terr else ""
-                lake_entry = {
-                    "province_id": rid,
-                    "province_type": "lake",
-                    "R": r, "G": g, "B": b,
-                    "x": xs.mean(),
-                    "y": ys.mean(),
-                    "territory_id": tid,
-                    "_pmap_index": start_index,
-                }
+                tid = terr.territory_id if terr else ""
+                lake_entry = ds.RegionMetadata(
+                    # For both territories & provinces
+                    region_level=ds.RegionLevel.PROVINCE,
+                    R=r, G=g, B=b,
+                    x=xs.mean(),
+                    y=ys.mean(),
+                    _pmap_index=start_index,
+                    territory_id=tid,
+
+                    # Only for provinces
+                    province_id=rid,
+                    province_type=ds.RegionType.LAKE,
+                    province_terrain=None,
+
+                    # Only for territories
+                    territory_type=None,
+                    province_ids=None,
+                )
                 province_pmap[comp_mask] = start_index
                 all_metadata.append(lake_entry)
                 if terr is not None:
-                    terr.setdefault("province_ids", []).append(rid)
+                    terr.province_ids = terr.province_ids or []
+                    terr.province_ids.append(rid)
                 start_index += 1
 
     with progress_controller.execute_phase(phase4) as sub_progress4:
+        # One pass over the territory map gives every territory its bounding box,
+        # so an iteration only touches its own pixels instead of the whole map.
+        terr_windows = region_windows(territory_pmap)
+
+        # A territory costs about as much as the area it covers, and territory
+        # sizes differ hugely. Weighting the iteration by area keeps the bar and
+        # the time-to-finish linear instead of stalling on the big territories.
+        terr_weights = []
+        for terr, _ in all_terrs:
+            window = terr_windows.get(terr._pmap_index)
+            if window is None:
+                terr_weights.append(1)
+            else:
+                terr_weights.append(max(1, (window[1] - window[0]) * (window[3] - window[2])))
+
         # Loop through all territories using iteration tracking
-        for terr, prov_count in sub_progress4.track_iteration(all_terrs):
-            terr_mask = territory_pmap == terr["_pmap_index"]
-            ptype = terr["territory_type"]
-            tid = terr["territory_id"]
+        for terr, prov_count in sub_progress4.track_iteration(all_terrs, weights=terr_weights):
+            region_type = terr.territory_type
+            tid = terr.territory_id
+
+            window = terr_windows.get(terr._pmap_index)
+            if window is None:
+                continue
+            y0, y1, x0, x1 = window
+            terr_mask = territory_pmap[y0:y1, x0:x1] == terr._pmap_index
+            terr_boundary = boundary_mask[y0:y1, x0:x1]
 
             # Subdivide non-lake pixels in this territory
             if lake_mask is not None:
-                terr_fill = terr_mask & ~lake_mask & ~boundary_mask
-                terr_border = (terr_mask & boundary_mask) | (terr_mask & lake_mask)
+                terr_lake = lake_mask[y0:y1, x0:x1]
+                terr_fill = terr_mask & ~terr_lake & ~terr_boundary
+                terr_border = (terr_mask & terr_boundary) | (terr_mask & terr_lake)
             else:
-                terr_fill = terr_mask & ~boundary_mask
-                terr_border = terr_mask & boundary_mask
+                terr_fill = terr_mask & ~terr_boundary
+                terr_border = terr_mask & terr_boundary
 
-            if exclude_ocean_density and ptype == "ocean":
+            if exclude_ocean_density and region_type == ds.RegionType.OCEAN:
                 terr_density = None
                 terr_density_strength = 1.0
             else:
-                terr_density = density_arr
+                terr_density = density_arr[y0:y1, x0:x1]
                 terr_density_strength = density_strength
 
-            jagged = jagged_land if ptype == "land" else jagged_ocean
+            amplitude_factor = jagged_land_strength if region_type == ds.RegionType.LAND else jagged_ocean_strength
 
             # Pass None for inner progress controller to create_region_map here
             # to keep granular updates balanced across territory iterations
-            pmap, meta, next_index = create_region_map(
+            pmap, metadata, next_index = create_region_map(
                 terr_fill, terr_border, prov_count, start_index,
-                ptype, series, "province_id", "province_type",
-                ProgressController(), # ignore sub progress as we already track loop progress
+                series, region_type, ds.RegionLevel.PROVINCE,
+                None, # ignore sub progress as we already track loop progress
                 density=terr_density, density_strength=terr_density_strength,
-                jagged=jagged
+                amplitude_factor=amplitude_factor
             )
 
-            # Tag each province with its parent territory
-            for m in meta:
-                m["territory_id"] = tid
+            # Tag each province with its parent territory, and move the centroids
+            # from this window's coordinates back into map coordinates.
+            for m in metadata:
+                m.territory_id = tid
+                m.x += x0
+                m.y += y0
 
             # Merge into global province pmap (don't overwrite lake provinces)
-            valid = (pmap >= 0) & (province_pmap < 0)
-            province_pmap[valid] = pmap[valid]
+            region = province_pmap[y0:y1, x0:x1]
+            valid = (pmap >= 0) & (region < 0)
+            region[valid] = pmap[valid]
 
             # Collect province_ids for territory (append to any existing lake ids)
-            existing = terr.get("province_ids", [])
-            terr["province_ids"] = existing + [m["province_id"] for m in meta]
+            existing = terr.province_ids or []
+            terr.province_ids = existing + [m.province_id for m in metadata]
 
-            all_metadata.extend(meta)
+            all_metadata.extend(metadata)
             start_index = next_index
 
     with progress_controller.execute_phase(phase5) as sub_progress5:
@@ -204,8 +267,8 @@ def generate_province_map(task_ctx: LimitedTaskContext, progress_controller: Pro
             if all_metadata and start_index > 0:
                 color_lut = np.zeros((start_index, 3), np.uint8)
                 for d in all_metadata:
-                    idx = d["_pmap_index"]
-                    color_lut[idx] = (d["R"], d["G"], d["B"])
+                    idx = d._pmap_index
+                    color_lut[idx] = (d.R, d.G, d.B)
                 valid = province_pmap >= 0
                 out[valid] = color_lut[province_pmap[valid]]
             province_image = Image.fromarray(out)
@@ -215,30 +278,23 @@ def generate_province_map(task_ctx: LimitedTaskContext, progress_controller: Pro
             terrain_image = project.terrain_image
             if terrain_image is not None:
                 terrain_arr = np.array(terrain_image)
-                _assign_terrain(all_metadata, terrain_arr, terrain_progress)
+                _assign_terrain(project, all_metadata, terrain_arr, terrain_progress)
             else:
                 for prov in terrain_progress.track_iteration(all_metadata):
-                    ptype = prov["province_type"]
-                    if ptype == "lake":
-                        prov["province_terrain"] = config.DEFAULT_TERRAIN_LAKE
-                    elif ptype == "ocean":
-                        prov["province_terrain"] = config.DEFAULT_TERRAIN_OCEAN
-                    else:
-                        prov["province_terrain"] = config.DEFAULT_TERRAIN_LAND
+                    region_type = prov.province_type
+                    prov.province_terrain = None
 
     with progress_controller.execute_phase(phase6):
-        project.province_image = province_image
-        project.province_data = all_metadata
-        project.modified = True
-        task_ctx.refresh_tab_view(TabName.PROVINCE)
+        task_ctx.project_controller.set_province_image(province_image)
+        task_ctx.project_controller.set_province_data(all_metadata)
 
     return province_image, all_metadata
 
 
 def _distribute(
-        territories, total_provinces, pixel_counts,
-        progress_controller: ProgressController, density_weights=None
-    ):
+        territories: list[ds.RegionMetadata], total_provinces: int, pixel_counts: ds.RegionIdToPixelCounts,
+        progress_controller: ProgressController, density_weights: dict[int, float] | None = None,
+    ) -> list[int]:
     """Distribute total_provinces proportionally across territories.
 
     When density_weights is provided, each territory's pixel count is scaled
@@ -249,11 +305,13 @@ def _distribute(
     if n == 0 or total_provinces <= 0:
         return [0] * n
 
-    terr_pixels = [pixel_counts.get(d["_pmap_index"], 0) for d in territories]
+    terr_pixels = [pixel_counts.get(d._pmap_index, 0) for d in territories]
 
     if density_weights is not None:
-        terr_pixels = [px * density_weights.get(d["_pmap_index"], 1.0)
-                       for px, d in zip(terr_pixels, territories)]
+        terr_pixels = [
+            px * density_weights.get(d._pmap_index, 1.0)
+            for px, d in zip(terr_pixels, territories)
+        ]
 
     total_pixels = sum(terr_pixels)
 
@@ -282,8 +340,7 @@ def _distribute(
 
     return alloc
 
-
-def _assign_terrain(metadata, terrain_arr, progress_controller: ProgressController):
+def _assign_terrain(project: Project, metadata: list[ds.RegionMetadata], terrain_arr: NDArray[Any], progress_controller: ProgressController) -> None:
     """Look up terrain color at each province center and assign province_terrain.
 
     Enforces category constraints: land provinces only get land terrains,
@@ -297,24 +354,25 @@ def _assign_terrain(metadata, terrain_arr, progress_controller: ProgressControll
         h, w = terrain_arr.shape[:2]
 
         # Build per-category lookups: (R, G, B) -> terrain name
-        land_lookup = {color: name for name, color in config.LAND_TERRAIN_TYPES.items()}
-        naval_lookup = {color: name for name, color in config.NAVAL_TERRAIN_TYPES.items()}
-        lake_lookup = {color: name for name, color in config.LAKE_TERRAIN_TYPES.items()}
+        land_lookup = {color: name for name, color in project.land_terrains.items()}
+        naval_lookup = {color: name for name, color in project.naval_terrains.items()}
+        lake_lookup = {color: name for name, color in project.lake_terrains.items()}
 
     with progress_controller.execute_phase(province_phase) as province_progress:
         for prov in province_progress.track_iteration(metadata):
-            px = int(round(prov["x"]))
-            py = int(round(prov["y"]))
+            px = int(round(prov.x))
+            py = int(round(prov.y))
             px = max(0, min(px, w - 1))
             py = max(0, min(py, h - 1))
             pixel = (int(terrain_arr[py, px, 0]),
-                    int(terrain_arr[py, px, 1]),
-                    int(terrain_arr[py, px, 2]))
+                     int(terrain_arr[py, px, 1]),
+                     int(terrain_arr[py, px, 2]))
 
-            ptype = prov["province_type"]
-            if ptype == "lake":
-                prov["province_terrain"] = lake_lookup.get(pixel, config.DEFAULT_TERRAIN_LAKE)
-            elif ptype == "ocean":
-                prov["province_terrain"] = naval_lookup.get(pixel, config.DEFAULT_TERRAIN_OCEAN)
+            # TODO: Use default values
+            region_type = prov.province_type
+            if region_type == ds.RegionType.LAKE:
+                prov.province_terrain = lake_lookup.get(pixel, None)
+            elif region_type == ds.RegionType.OCEAN:
+                prov.province_terrain = naval_lookup.get(pixel, None)
             else:
-                prov["province_terrain"] = land_lookup.get(pixel, config.DEFAULT_TERRAIN_LAND)
+                prov.province_terrain = land_lookup.get(pixel, None)

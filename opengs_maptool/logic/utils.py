@@ -1,30 +1,37 @@
 from __future__ import annotations
+from functools import lru_cache
+
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 from scipy.spatial import cKDTree
 from scipy.ndimage import distance_transform_edt, label as ndlabel
-from typing import Any
+from typing import Any, TYPE_CHECKING
 import opengs_maptool.config as config
-from opengs_maptool.controllers.progress_controller import ProgressController
+from opengs_maptool.controllers.progress_controller import NULL_PROGRESS, ProgressController
+import opengs_maptool.logic.datastructure as ds
+from opengs_maptool.logic.numb_gen import NumberSeries
+
+if TYPE_CHECKING:
+    from opengs_maptool.models.project import Project
 
 MAX_LLOYD_SAMPLE = 100_000
 
 used_colors = set()
 
 
-def clear_used_colors():
+def clear_used_colors() -> None:
     used_colors.clear()
 
 
-def color_from_id(index, ptype):
+def color_from_id(index: int, region_type: ds.RegionType) -> ds.ColorTuple:
     rng = np.random.default_rng(index + 1)
     while True:
-        if ptype == "ocean":
+        if region_type == ds.RegionType.OCEAN:
             r = rng.integers(0, 60)
             g = rng.integers(0, 80)
             b = rng.integers(100, 180)
-        elif ptype == "lake":
+        elif region_type == ds.RegionType.LAKE:
             r = rng.integers(0, 80)
             g = rng.integers(80, 180)
             b = rng.integers(100, 200)
@@ -37,8 +44,10 @@ def color_from_id(index, ptype):
             return color
 
 
-def random_seeds(mask, num_points, rng_seed=None, density=None,
-                 density_strength=1.0):
+def random_seeds(
+        mask: ds.BooleanMaskMap, num_points: int, rng_seed: int | None = None,
+        density=None, density_strength: float = 1.0,
+    ) -> list[ds.IntCoordinate]:
     """Pick num_points random pixels from mask.
 
     When density is provided (2D uint8 array, same shape as mask),
@@ -66,7 +75,11 @@ def random_seeds(mask, num_points, rng_seed=None, density=None,
     return [(int(x), int(y)) for y, x in coords_yx[indices]]
 
 
-def lloyd_relaxation(mask, point_seeds, progress_controller: ProgressController, rng_seed=None, iterations=4) -> list[tuple[int, int]]:
+def lloyd_relaxation(
+        mask: ds.BooleanMaskMap, point_seeds: list[ds.IntCoordinate],
+        progress_controller: ProgressController, rng_seed: int | None = None,
+        iterations: int = 4,
+    ) -> list[ds.IntCoordinate]:
     """
     Improve seed placement by iteratively moving each seed to the centroid
     of its Voronoi cell.
@@ -87,9 +100,13 @@ def lloyd_relaxation(mask, point_seeds, progress_controller: ProgressController,
         coords_xy = np.flip(coords_yx, axis=1).astype(np.float32)
         rng = np.random.default_rng(rng_seed)
 
-        # Subsample for centroid computation
-        if len(coords_xy) > MAX_LLOYD_SAMPLE:
-            sample_idx = rng.choice(len(coords_xy), size=MAX_LLOYD_SAMPLE, replace=False)
+        # Subsample for centroid computation. A centroid only needs a few dozen
+        # samples per cell to be accurate enough, and this runs once per cell per
+        # iteration, so the cap follows the seed count instead of always being
+        # MAX_LLOYD_SAMPLE (which dominated small territories).
+        sample_cap = min(MAX_LLOYD_SAMPLE, max(2048, 64 * len(point_seeds)))
+        if len(coords_xy) > sample_cap:
+            sample_idx = rng.choice(len(coords_xy), size=sample_cap, replace=False)
             sample_xy = coords_xy[sample_idx]
         else:
             sample_xy = coords_xy
@@ -125,43 +142,152 @@ def lloyd_relaxation(mask, point_seeds, progress_controller: ProgressController,
     return point_seeds
 
 
-def _build_jitter_maps(h, w, seeds_arr):
-    """Build spatially-correlated noise maps for jagged border effect.
+def _content_window(*masks: ds.BooleanMaskMap | None) -> tuple[int, int, int, int] | None:
+    """Smallest (y0, y1, x0, x1) holding every True pixel of the given masks."""
+    any_true: ds.BooleanMaskMap | None = None
+    for mask in masks:
+        if mask is None:
+            continue
+        any_true = mask if any_true is None else (any_true | mask)
+    if any_true is None:
+        return None
+    rows = np.flatnonzero(any_true.any(axis=1))
+    if rows.size == 0:
+        return None
+    cols = np.flatnonzero(any_true.any(axis=0))
+    return int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
 
-    Returns (jitter_x, jitter_y) arrays of shape (h, w), or (None, None)
-    if jagged borders cannot be applied.
-    """
+
+def _avg_seed_spacing(seeds_arr: ds.JitterSeedsArray) -> float:
+    """Mean nearest-neighbour distance between seeds, in pixels."""
     if len(seeds_arr) < 2:
-        return None, None
+        return 0.0
+    nn_dists, _ = cKDTree(seeds_arr).query(seeds_arr, k=2)
+    return float(nn_dists[:, 1].mean())
 
+
+@lru_cache(maxsize=16)
+def _spectral_filter(h: int, w: int, cell_size: float) -> NDArray[np.float32]:
+    """Amplitude envelope for _fractal_field, cached per grid size."""
+    fy = np.fft.fftfreq(h)[:, None]
+    fx = np.fft.rfftfreq(w)[None, :]
+    freq = np.sqrt(fy * fy + fx * fx)
+    freq[0, 0] = 1.0
+
+    f_low = 1.0 / max(cell_size, 2.0)                       # biggest feature
+    f_high = 1.0 / max(config.JAGGED_MIN_WAVELENGTH, 2.0)   # finest detail
+
+    with np.errstate(divide="ignore", over="ignore"):
+        amp = (freq / f_low) ** (-config.JAGGED_DETAIL / 2.0)
+    # Soft band limits. Hard cutoffs leave the fine end as pure fuzz and drop
+    # the middle of the spectrum, which is what makes borders read as either
+    # smooth lobes or white noise instead of drawn strokes.
+    amp /= np.sqrt(1.0 + (f_low / (freq + 1e-12)) ** 4.0)
+    amp /= np.sqrt(1.0 + (freq / f_high) ** 4.0)
+    amp[0, 0] = 0.0
+    return amp.astype(np.float32)
+
+
+def _fractal_field(h: int, w: int, cell_size: float, rng: np.random.Generator) -> NDArray[np.float32]:
+    """Unit-variance fractal noise, synthesised in the frequency domain.
+
+    Amplitude falls off as f**(-JAGGED_DETAIL/2), so features of every scale are
+    present at once: one bend per cell at the coarse end, raggedness at the
+    JAGGED_MIN_WAVELENGTH end. Structure much larger than a cell is rolled off,
+    because it would warp whole regions instead of bending the borders between
+    them.
+    """
+    from scipy.fft import irfft2, rfft2
+
+    workers = -1 if h * w > 512 * 512 else 1
+    white = rng.standard_normal((h, w)).astype(np.float32)
+    spectrum = rfft2(white, workers=workers)
+    spectrum *= _spectral_filter(h, w, round(cell_size, 3))
+    spectrum[0, 0] = 0.0
+    field = irfft2(spectrum, s=(h, w), workers=workers)
+    std = float(field.std())
+    if std > 1e-9:
+        field = field / std
+    return field
+
+
+def _strength_field(h: int, w: int, cell_size: float, rng: np.random.Generator) -> NDArray[np.float32] | None:
+    """Very low frequency multiplier so border character varies across a map.
+
+    Uniform noise on every border is a giveaway: real maps mix tidy borders
+    (a river, a surveyed line) with wild ones. This modulates displacement
+    strength over ~4 cells so neighbouring regions do not all wobble alike.
+    """
     from scipy.ndimage import zoom as ndzoom
 
-    rng = np.random.default_rng(42)
-    seed_tree = cKDTree(seeds_arr)
-    nn_dists, _ = seed_tree.query(seeds_arr, k=2)
-    avg_dist = float(nn_dists[:, 1].mean())
-    amplitude = avg_dist * config.JAGGED_BORDER_AMPLITUDE
-
-    # Coarse noise grid — each cell covers ~avg_dist/4 pixels
-    cell = max(4, int(avg_dist / 4))
-    ch = (h + cell - 1) // cell + 1
-    cw = (w + cell - 1) // cell + 1
-    jx = ndzoom(rng.uniform(-amplitude, amplitude, (ch, cw)),
-                cell, order=1)[:h, :w].astype(np.float32)
-    jy = ndzoom(rng.uniform(-amplitude, amplitude, (ch, cw)),
-                cell, order=1)[:h, :w].astype(np.float32)
-    return jx, jy
+    amount = config.JAGGED_VARIATION
+    if amount <= 0:
+        return None
+    step = max(8.0, cell_size * 4.0)
+    gh = int(np.ceil(h / step)) + 2
+    gw = int(np.ceil(w / step)) + 2
+    coarse = rng.standard_normal((gh, gw)).astype(np.float32)
+    up = ndzoom(coarse, (h / gh, w / gw), order=1)[:h, :w]
+    std = float(up.std())
+    if std > 1e-6:
+        up = up / std
+    return 1.0 + amount * np.tanh(up * 0.8)
 
 
-def _jitter_coords(coords_xy, coords_yx, jitter_x, jitter_y):
-    """Return a copy of coords_xy with spatially-correlated noise added."""
-    out = coords_xy.copy()
-    out[:, 0] += jitter_x[coords_yx[:, 0], coords_yx[:, 1]]
-    out[:, 1] += jitter_y[coords_yx[:, 0], coords_yx[:, 1]]
-    return out
+class _JaggedWarp:
+    """Fractal domain warp used to break Voronoi straightness.
+
+    A region border is the argmin of a distance field, so it is a straight line
+    by construction — Lloyd relaxation pushes it even closer to one. The only
+    way to get a hand-drawn edge is to query that distance field in a
+    *displaced* coordinate space, and the displacement has to be broadband:
+
+      * coarse features (~one cell) give the long, confident bends and detours
+        a cartographer draws
+      * mid scales give the small zig-zags along a border
+      * the finest detail (~2 px) gives the ragged, drawn-by-hand pixels
+
+    A single smooth noise band (the previous implementation) bent every border
+    by a couple of pixels at one frequency, which reads as "wavy straight
+    line" rather than as a drawn border.
+
+    The field is built for the bounding box of the mask being processed, so
+    cost scales with the pixels actually assigned, not with the map size.
+    """
+
+    def __init__(self, shape: tuple[int, int], avg_dist: float, amplitude_factor: float,
+                 rng: np.random.Generator):
+        h, w = shape
+        self.empty = True
+        if avg_dist <= 0 or amplitude_factor <= 0 or h <= 0 or w <= 0:
+            return
+
+        # Per-channel RMS so the displacement vector has the requested length.
+        amplitude = amplitude_factor * avg_dist / np.sqrt(2.0)
+        cell_size = max(avg_dist, 4.0)
+        strength = _strength_field(h, w, cell_size, rng)
+        self.dx = amplitude * _fractal_field(h, w, cell_size, rng)
+        self.dy = amplitude * _fractal_field(h, w, cell_size, rng)
+        if strength is not None:
+            self.dx *= strength
+            self.dy *= strength
+        self.empty = False
+
+    def warp(self, coords_xy: ds.JitterSeedsArray, coords_yx: ds.JitterSeedsArray,
+             origin_yx: tuple[int, int]) -> ds.JitterSeedsArray:
+        """Return coords_xy displaced by the field (local bbox coordinates)."""
+        if self.empty:
+            return coords_xy
+        origin_y, origin_x = origin_yx
+        local_y = coords_yx[:, 0] - origin_y
+        local_x = coords_yx[:, 1] - origin_x
+        out = coords_xy.copy()
+        out[:, 0] += self.dx[local_y, local_x]
+        out[:, 1] += self.dy[local_y, local_x]
+        return out
 
 
-def _remove_enclaves(pmap, mask, progress_controller: ProgressController):
+def _remove_enclaves(pmap: ds.RegionPixelMap, mask: ds.BooleanMaskMap, progress_controller: ProgressController) -> None:
     """Reassign disconnected region fragments to surrounding regions.
 
     For each region, keeps only the largest connected component.
@@ -174,9 +300,19 @@ def _remove_enclaves(pmap, mask, progress_controller: ProgressController):
     cleared = np.zeros(pmap.shape, dtype=bool)
 
     if len(unique_ids) > 0:
+        # Per-region bounding boxes, so each connectivity check only has to look
+        # at the area the region actually covers. The previous version labelled
+        # the whole map once per region, which is O(regions * map).
+        windows = region_windows(pmap)
+
         # Track loop iteration through unique region IDs (dominates ~95% of enclave removal)
         for rid in progress_controller.track_iteration(unique_ids):
-            region_mask = pmap == rid
+            rid = int(rid)
+            window = windows.get(rid)
+            if window is None:
+                continue
+            ty0, ty1, tx0, tx1 = window
+            region_mask = pmap[ty0:ty1, tx0:tx1] == rid
             labeled, n = ndlabel(region_mask)
             if n <= 1:
                 continue
@@ -184,16 +320,54 @@ def _remove_enclaves(pmap, mask, progress_controller: ProgressController):
             comp_sizes = np.bincount(labeled.ravel())[1:]  # skip background 0
             largest = comp_sizes.argmax() + 1
             small = region_mask & (labeled != largest)
-            pmap[small] = -1
-            cleared |= small
+            region_view = pmap[ty0:ty1, tx0:tx1]
+            region_view[small] = -1
+            cleared[ty0:ty1, tx0:tx1] |= small
 
-    # Fill cleared pixels from nearest assigned neighbor
+    # Fill cleared pixels from nearest assigned neighbor. Every source pixel is
+    # inside the mask window, so cropping the transform to it stays exact.
     if cleared.any() and (pmap >= 0).any():
-        _, (ny, nx) = distance_transform_edt(pmap < 0, return_indices=True)
-        pmap[cleared] = pmap[ny[cleared], nx[cleared]]
+        window = _content_window(mask)
+        if window is None:
+            return
+        wy0, wy1, wx0, wx1 = window
+        sub = pmap[wy0:wy1, wx0:wx1]
+        _, (ny, nx) = distance_transform_edt(sub < 0, return_indices=True)
+        sub_cleared = cleared[wy0:wy1, wx0:wx1]
+        sub[sub_cleared] = sub[ny[sub_cleared], nx[sub_cleared]]
+        cleared[wy0:wy1, wx0:wx1] = False
+        pmap[wy0:wy1, wx0:wx1] = sub
 
 
-def assign_regions(mask, seeds, start_index, progress_controller: ProgressController, jagged=False):
+def region_windows(pmap: ds.RegionPixelMap) -> dict[int, tuple[int, int, int, int]]:
+    """Bounding box per region id as {id: (y0, y1, x0, x1)}.
+
+    One C-level pass over the map instead of a scan per region; regions are
+    dense sequential indices, which is what find_objects needs.
+    """
+    from scipy.ndimage import find_objects
+
+    if pmap.size == 0:
+        return {}
+    # find_objects skips the background label 0 and its result is positional:
+    # entry i belongs to label i + 1. Shifting the map by one therefore makes
+    # entry i belong to region id i, with -1 (unassigned) as the background.
+    highest = int(pmap.max()) + 1
+    slices = find_objects(pmap + 1, max_label=highest + 1)
+    windows = {}
+    for rid, window in enumerate(slices):
+        if window is None:
+            continue
+        windows[rid] = (
+            window[0].start, window[0].stop, window[1].start, window[1].stop
+        )
+    return windows
+
+
+def assign_regions(
+        mask: ds.BooleanMaskMap, seeds: list[ds.IntCoordinate], start_index: int,
+        progress_controller: ProgressController, amplitude_factor=0.0
+    ) -> ds.RegionPixelMap:
     """
     Assign each pixel in mask to the nearest seed, respecting boundaries.
 
@@ -203,10 +377,10 @@ def assign_regions(mask, seeds, start_index, progress_controller: ProgressContro
     boundary lines. Seedless components are filled by nearest assigned
     pixel (Euclidean fallback).
 
-    When jagged=True, spatially-correlated noise is added to pixel
-    coordinates before the nearest-seed query, producing irregular
-    borders instead of straight Voronoi edges. A post-processing pass
-    removes any enclaves created by the noise.
+    When amplitude_factor > 0, pixel coordinates are displaced by a fractal
+    noise field (see _JaggedWarp) before the nearest-seed query, producing
+    hand-drawn looking borders instead of straight Voronoi edges. A
+    post-processing pass removes any enclaves created by the noise.
     """
 
     """
@@ -225,16 +399,25 @@ def assign_regions(mask, seeds, start_index, progress_controller: ProgressContro
 
     with progress_controller.execute_phase(jitter_phase):
         h, w = mask.shape
-        pmap = np.full((h, w), -1, np.int32)
+        pmap: ds.RegionPixelMap = np.full((h, w), -1, np.int32)
 
         if not seeds or not mask.any():
             return pmap
 
-        seeds_arr = np.array(seeds, dtype=np.float32)
+        seeds_arr: ds.JitterSeedsArray = np.array(seeds, dtype=np.float32)
 
-        jitter_x = jitter_y = None
-        if jagged:
-            jitter_x, jitter_y = _build_jitter_maps(h, w, seeds_arr)
+        warp = None
+        origin_yx = (0, 0)
+        if amplitude_factor != 0.0:
+            # Build the field only over the bounding box of this mask, so a
+            # per-territory call costs its own pixels, not the whole map.
+            window = _content_window(mask)
+            if window is not None:
+                origin_y, origin_x = window[0], window[2]
+                bbox = (window[1] - origin_y, window[3] - origin_x)
+                rng = np.random.default_rng(config.JAGGED_SEED)
+                warp = _JaggedWarp(bbox, _avg_seed_spacing(seeds_arr), amplitude_factor, rng)
+                origin_yx = (origin_y, origin_x)
 
     with progress_controller.execute_phase(label_phase):
         labeled, num_components = ndlabel(mask)
@@ -243,11 +426,11 @@ def assign_regions(mask, seeds, start_index, progress_controller: ProgressContro
     with progress_controller.execute_phase(assign_phase) as assign_progress:
         if num_components <= 1:
             # Single component - direct KDTree query
-            coords_yx = np.column_stack(np.where(mask))
+            coords_yx: NDArray[np.intp] = np.column_stack(np.where(mask))
             coords_xy = np.flip(coords_yx, axis=1).astype(np.float32)
             query_xy = coords_xy
-            if jitter_x is not None:
-                query_xy = _jitter_coords(coords_xy, coords_yx, jitter_x, jitter_y)
+            if warp is not None:
+                query_xy = warp.warp(coords_xy, coords_yx, origin_yx)
             tree = cKDTree(seeds_arr)
             _, labels = tree.query(query_xy, k=1)
             pmap[coords_yx[:, 0], coords_yx[:, 1]] = labels + start_index
@@ -270,8 +453,8 @@ def assign_regions(mask, seeds, start_index, progress_controller: ProgressContro
                 coords_yx = np.column_stack(np.where(comp_mask))
                 coords_xy = np.flip(coords_yx, axis=1).astype(np.float32)
                 query_xy = coords_xy
-                if jitter_x is not None:
-                    query_xy = _jitter_coords(coords_xy, coords_yx, jitter_x, jitter_y)
+                if warp is not None:
+                    query_xy = warp.warp(coords_xy, coords_yx, origin_yx)
 
                 local_seeds = seeds_arr[seed_indices]
                 tree = cKDTree(local_seeds)
@@ -292,25 +475,32 @@ def assign_regions(mask, seeds, start_index, progress_controller: ProgressContro
             ua = unassigned
             pmap[ua] = pmap[ny[ua], nx[ua]]
 
-    # 5. Remove enclaves created by jitter
+    # 5. Remove enclaves created by the warp
     with progress_controller.execute_phase(enclave_phase) as enclave_progress:
-        if jitter_x is not None:
+        if warp is not None:
             _remove_enclaves(pmap, mask, enclave_progress)
 
     return pmap
 
 
-def is_sea_color(arr):
-    r, g, b = config.OCEAN_COLOR
+def _matches_color(arr: ds.ColorPixelMap, color: ds.ColorTuple) -> ds.BooleanMaskMap:
+    r, g, b = color
     return (arr[..., 0] == r) & (arr[..., 1] == g) & (arr[..., 2] == b)
 
 
-def is_lake_color(arr):
-    r, g, b = config.LAKE_COLOR
-    return (arr[..., 0] == r) & (arr[..., 1] == g) & (arr[..., 2] == b)
+def is_land_color(project: Project, arr: ds.ColorPixelMap) -> ds.BooleanMaskMap:
+    return _matches_color(arr, project.land_color)
 
 
-def assign_borders(pmap, border_mask):
+def is_sea_color(project: Project, arr: ds.ColorPixelMap) -> ds.BooleanMaskMap:
+    return _matches_color(arr, project.ocean_color)
+
+
+def is_lake_color(project: Project, arr: ds.ColorPixelMap) -> ds.BooleanMaskMap:
+    return _matches_color(arr, project.lake_color)
+
+
+def assign_borders(pmap: ds.RegionPixelMap, border_mask: ds.BooleanMaskMap) -> None:
     valid = pmap >= 0
     if not valid.any() or not border_mask.any():
         return
@@ -321,9 +511,11 @@ def assign_borders(pmap, border_mask):
 
 
 def combine_maps(
-        land_map, sea_map, metadata, land_mask, sea_mask,
+        land_map: ds.RegionPixelMap, sea_map: ds.RegionPixelMap,
+        metadata: list[ds.RegionMetadata],
+        land_mask: ds.BooleanMaskMap, sea_mask: ds.BooleanMaskMap,
         progress_controller: ProgressController,
-        ) -> tuple[Image.Image, NDArray[np.int32]]:
+    ) -> tuple[ds.TerritoryImage, ds.RegionPixelMap]:
     """Merge land/sea maps into RGB image. Returns (image, combined_pmap)."""
 
     """
@@ -342,7 +534,7 @@ def combine_maps(
         else:
             h, w = sea_map.shape
 
-        combined = np.full((h, w), -1, np.int32)
+        combined: ds.RegionPixelMap = np.full((h, w), -1, np.int32)
 
         if land_map is not None:
             lm = (land_map >= 0) & land_mask
@@ -367,7 +559,7 @@ def combine_maps(
             color_lut = np.zeros((len(metadata), 3), np.uint8)
 
             for index, d in enumerate(metadata):
-                color_lut[index] = (d["R"], d["G"], d["B"])
+                color_lut[index] = (d.R, d.G, d.B)
 
             valid = combined >= 0
             out[valid] = color_lut[combined[valid]]
@@ -376,19 +568,19 @@ def combine_maps(
     return image, combined
 
 
-def extract_masks(boundary_image, land_image):
+def extract_masks(project: Project) -> ds.Masks:
     """Extract all masks from boundary and land images.
 
     Returns dict with keys: boundary_mask, land_mask, sea_mask,
     land_fill, land_border, sea_fill, sea_border, map_h, map_w
     """
-    if boundary_image is None and land_image is None:
+    if project.boundary_image is None and project.land_image is None:
         raise ValueError(
             "Need at least boundary OR ocean image to determine map size.")
 
     # BOUNDARY MASK
-    if boundary_image is not None:
-        b_arr = np.array(boundary_image, copy=False)
+    if project.boundary_image is not None:
+        b_arr = np.array(project.boundary_image, copy=False)
 
         if b_arr.ndim == 3:
             r, g, b = config.BOUNDARY_COLOR
@@ -406,10 +598,10 @@ def extract_masks(boundary_image, land_image):
         boundary_mask = None
 
     # LAND / SEA / LAKE MASKS
-    if land_image is not None:
-        o_arr = np.array(land_image, copy=False)
-        sea_mask = is_sea_color(o_arr)
-        lake_mask = is_lake_color(o_arr)
+    if project.land_image is not None:
+        o_arr = np.array(project.land_image, copy=False)
+        sea_mask = is_sea_color(project, o_arr)
+        lake_mask = is_lake_color(project, o_arr)
         land_mask = ~sea_mask  # lake pixels are part of land
 
         if boundary_mask is None:
@@ -435,30 +627,33 @@ def extract_masks(boundary_image, land_image):
         sea_fill = sea_mask & ~boundary_mask
         sea_border = boundary_mask | land_mask
 
-    return {
-        "boundary_mask": boundary_mask,
-        "land_mask": land_mask,
-        "sea_mask": sea_mask,
-        "lake_mask": lake_mask,
-        "land_fill": land_fill,
-        "land_border": land_border,
-        "sea_fill": sea_fill,
-        "sea_border": sea_border,
-        "map_h": map_h,
-        "map_w": map_w,
-    }
+    return ds.Masks(
+        boundary_mask=boundary_mask,
+        land_mask=land_mask,
+        sea_mask=sea_mask,
+        lake_mask=lake_mask,
+        land_fill=land_fill,
+        land_border=land_border,
+        sea_fill=sea_fill,
+        sea_border=sea_border,
+        map_h=map_h,
+        map_w=map_w,
+    )
 
 
 def create_region_map(
-        fill_mask, border_mask, num_points, start_index,
-        ptype, series, id_key, type_key,
+        fill_mask: ds.BooleanMaskMap, border_mask: ds.BooleanMaskMap,
+        num_points: int, start_index: int,
+        series: NumberSeries,
+        region_type: ds.RegionType, region_level: ds.RegionLevel,
         progress_controller: ProgressController,
-        density=None, density_strength=1.0, jagged=False
-    ) -> tuple[NDArray[np.int32], list[dict[str, Any]], int]:
-    """Unified region map creator for both provinces and territories.
-
-    id_key/type_key control metadata key names (e.g. "province_id"/"province_type"
-    or "territory_id"/"territory_type").
+        density: NDArray[Any] | None = None, density_strength: float = 1.0,
+        amplitude_factor=0.0,
+    ) -> tuple[ds.RegionPixelMap, list[ds.RegionMetadata], int]:
+    """
+    Unified region map creator for both provinces and territories.
+    Raises:
+        NumberSeriesExhaustedError: Raised when the NumberSeries for region IDs is exhausted.
     """
 
     """
@@ -477,32 +672,52 @@ def create_region_map(
     Out of this, the following step distribution is concluded:
     """
 
+    if progress_controller is None:
+        progress_controller = NULL_PROGRESS
+
     sampling_phase = progress_controller.add_phase(step_weight=36)
     lloyd_phase = progress_controller.add_phase(step_weight=round(118 * (config.LLOYD_ITERATIONS / 4)))
     assign_phase = progress_controller.add_phase(step_weight=656)
     borders_phase = progress_controller.add_phase(step_weight=190)
+    full_shape = fill_mask.shape
 
     with progress_controller.execute_phase(sampling_phase):
         if num_points <= 0 or not fill_mask.any():
-            empty = np.full(fill_mask.shape, -1, np.int32)
+            empty = np.full(full_shape, -1, np.int32)
             return empty, [], start_index
 
-        seeds = random_seeds(fill_mask, num_points, density=density,
-                            density_strength=density_strength)
+        # Everything below runs on the bounding box of the masks. Province
+        # generation calls this once per territory on the whole map array, and
+        # an exact distance transform over a few million pixels just to fill a
+        # few hundred pixels in one corner was ~50% of the generation time.
+        # Every fill source is inside this box, so the result stays exact.
+        window = _content_window(fill_mask, border_mask)
+        if window is None:
+            return np.full(full_shape, -1, np.int32), [], start_index
+        y0, y1, x0, x1 = window
+        fill_mask = fill_mask[y0:y1, x0:x1]
+        if border_mask is not None:
+            border_mask = border_mask[y0:y1, x0:x1]
+        if density is not None:
+            density = density[y0:y1, x0:x1]
+
+        seeds = random_seeds(
+            fill_mask, num_points, density=density, density_strength=density_strength
+        )
 
     with progress_controller.execute_phase(lloyd_phase) as lloyd_progress:
         if not seeds:
-            empty = np.full(fill_mask.shape, -1, np.int32)
+            empty = np.full(full_shape, -1, np.int32)
             return empty, [], start_index
         else:
-            seeds = lloyd_relaxation(
+            seeds = lloyd_relaxation( # TODO: provide an rng seed for reproducibility
                 mask=fill_mask, point_seeds=seeds,
                 progress_controller=lloyd_progress,
                 iterations=config.LLOYD_ITERATIONS,
             )
 
     with progress_controller.execute_phase(assign_phase) as assign_progress:
-        pmap = assign_regions(fill_mask, seeds, start_index, assign_progress, jagged=jagged)
+        pmap = assign_regions(fill_mask, seeds, start_index, assign_progress, amplitude_factor=amplitude_factor)
 
     with progress_controller.execute_phase(borders_phase) as borders_progress:
         build_phase = borders_progress.add_phase(step_weight=100)
@@ -510,19 +725,37 @@ def create_region_map(
 
         with borders_progress.execute_phase(build_phase):
             # Should be very fast, probably no substeps needed
-            metadata = _build_region_metadata(pmap, seeds, start_index, ptype,
-                                            series, id_key, type_key)
+            metadata = _build_region_metadata(
+                pmap, seeds, start_index, series, region_type, region_level,
+            )
 
         with borders_progress.execute_phase(assign_phase):
             # assign_borders is not able to create sub progress (based mostly on external functions)
             assign_borders(pmap, border_mask)
             next_index = start_index + len(seeds)
 
+        # Metadata centroids are bbox-local; put them back in map coordinates.
+        if x0 or y0:
+            for entry in metadata:
+                entry.x += x0
+                entry.y += y0
+
+    if pmap.shape != full_shape:
+        placed = np.full(full_shape, -1, np.int32)
+        placed[y0:y1, x0:x1] = pmap
+        pmap = placed
+
     return pmap, metadata, next_index
 
 
-def _build_region_metadata(pmap, seeds, start_index, ptype, series,
-                           id_key, type_key):
+def _build_region_metadata(
+        pmap: ds.RegionPixelMap, seeds: list[ds.IntCoordinate], start_index: int,
+        series: NumberSeries, region_type: ds.RegionType, region_level: ds.RegionLevel,
+    ) -> list[ds.RegionMetadata]:
+    """
+    Raises:
+        NumberSeriesExhaustedError: Raised when the NumberSeries for region IDs is exhausted.
+    """
     valid_mask = pmap >= 0
     ys, xs = np.where(valid_mask)
     flat = pmap[valid_mask]
@@ -539,15 +772,23 @@ def _build_region_metadata(pmap, seeds, start_index, ptype, series,
             continue
         index = start_index + i
         rid = series.get_id()
-        if rid is None:
-            continue
-        r, g, b = color_from_id(index, ptype)
-        metadata.append({
-            id_key: rid,
-            type_key: ptype,
-            "R": r, "G": g, "B": b,
-            "x": sum_x[i] / counts[i],
-            "y": sum_y[i] / counts[i],
-            "_pmap_index": index,
-        })
+        r, g, b = color_from_id(index, region_type)
+        metadata.append(ds.RegionMetadata(
+            # For both territories & provinces
+            region_level=region_level,
+            R=r, G=g, B=b,
+            x=sum_x[i] / counts[i],
+            y=sum_y[i] / counts[i],
+            _pmap_index=index,
+            territory_id=rid if region_level == ds.RegionLevel.TERRITORY else None, # usually would be parent id in provinces
+
+            # Only for provinces
+            province_id=rid if region_level == ds.RegionLevel.PROVINCE else None,
+            province_type=region_type if region_level == ds.RegionLevel.PROVINCE else None,
+            province_terrain=None,
+
+            # Only for territories
+            territory_type=region_type if region_level == ds.RegionLevel.TERRITORY else None,
+            province_ids=None,
+        ))
     return metadata

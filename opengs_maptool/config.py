@@ -32,9 +32,10 @@ OCEAN_TERRITORIES_DEFAULT = 300
 OCEAN_TERRITORIES_TICK = 20
 OCEAN_TERRITORIES_STEP = 10
 
-# Land Map Color Code
-OCEAN_COLOR = (5, 20, 18)  # RGB
-LAKE_COLOR = (0, 255, 0)
+# Default land map color code
+DEFAULT_LAND_COLOR = (122, 122, 122)  # RGB
+DEFAULT_OCEAN_COLOR = (5, 20, 18)
+DEFAULT_LAKE_COLOR = (0, 255, 0)
 
 # Boundary Map Color Code
 BOUNDARY_COLOR = (0, 0, 0)
@@ -44,7 +45,32 @@ MAX_IMAGE_PIXELS = 300000000
 
 # Generation algorithm
 LLOYD_ITERATIONS = 4
-JAGGED_BORDER_AMPLITUDE = 0.12  # fraction of avg seed spacing used as noise
+
+# Jagged Land Border Amplitud Factor
+JAGGED_BORDER_LAND_AMPLITUDE_DEFAULT = 12  # fraction of avg seed spacing used as noise.  Slider value (divided by ..._DIVISOR = 0.12)
+JAGGED_BORDER_LAND_AMPLITUDE_MIN = 0
+JAGGED_BORDER_LAND_AMPLITUDE_MAX  = 50
+JAGGED_BORDER_LAND_AMPLITUDE_TICK = 1
+JAGGED_BORDER_LAND_AMPLITUDE_STEP = 1
+JAGGED_BORDER_LAND_AMPLITUDE_DIVISOR = 100
+
+# Jagged Ocean Border Amplitud Factor
+JAGGED_BORDER_OCEAN_AMPLITUDE_DEFAULT = 12  # fraction of avg seed spacing used as noise.  Slider value (divided by ..._DIVISOR = 0.12)
+JAGGED_BORDER_OCEAN_AMPLITUDE_MIN = 0
+JAGGED_BORDER_OCEAN_AMPLITUDE_MAX  = 50
+JAGGED_BORDER_OCEAN_AMPLITUDE_TICK = 1
+JAGGED_BORDER_OCEAN_AMPLITUDE_STEP = 1
+JAGGED_BORDER_OCEAN_AMPLITUDE_DIVISOR = 100
+
+# Shape of the border displacement field
+# The border between two regions is the argmin of a distance field, so it is a
+# straight line by construction. Borders are made to look hand drawn by querying
+# that field in a displaced coordinate space, using fractal (1/f) noise so that
+# every scale is represented: one bend per cell down to pixel-scale raggedness.
+JAGGED_DETAIL = 1.1             # spectral falloff: higher = smoother, softer borders
+JAGGED_VARIATION = 0.6          # 0 = every border wobbles alike, 1 = strong variety
+JAGGED_MIN_WAVELENGTH = 2.0     # px, finest feature the field may produce
+JAGGED_SEED = None              # None -> a new pattern each run, int -> reproducible
 
 # Number Series
 PROVINCE_ID_PREFIX = "PRV"
@@ -56,14 +82,15 @@ TERRITORY_ID_END = 999999
 
 # Density Image
 DEFAULT_DENSITY_GREY = 128
-DENSITY_STRENGTH_DEFAULT = 20  # Slider value (divided by 10 = 2.0)
+DENSITY_STRENGTH_DEFAULT = 20  # Slider value (divided by DENSITY_STRENGTH_DIVISOR = 2.0)
 DENSITY_STRENGTH_MIN = 0
 DENSITY_STRENGTH_MAX = 50
 DENSITY_STRENGTH_TICK = 5
 DENSITY_STRENGTH_STEP = 1
+DENSITY_STRENGTH_DIVISOR = 10 # Divides all of the above values to get the actual strength factor used in the algorithm
 
-# Terrain Types — color: (R, G, B)
-LAND_TERRAIN_TYPES = {
+# Default Terrain Types — color: (R, G, B)
+DEFAULT_LAND_TERRAIN_TYPES = {
     "forest":   (89, 199, 85),
     "hills":    (248, 255, 153),
     "mountain": (157, 192, 208),
@@ -74,23 +101,15 @@ LAND_TERRAIN_TYPES = {
     "desert":   (255, 127, 0),
 }
 
-NAVAL_TERRAIN_TYPES = {
+DEFAULT_NAVAL_TERRAIN_TYPES = {
     "deep_ocean":   (2, 38, 150),
     "shallow_sea":  (56, 118, 217),
     "fjords":       (75, 162, 198),
 }
 
-LAKE_TERRAIN_TYPES = {
+DEFAULT_LAKE_TERRAIN_TYPES = {
     "lakes": (58, 91, 255),
 }
-
-# All terrain types combined (for color lookup)
-TERRAIN_TYPES = {**LAND_TERRAIN_TYPES, **NAVAL_TERRAIN_TYPES, **LAKE_TERRAIN_TYPES}
-
-# Default terrain per province type (used when no terrain image or no color match)
-DEFAULT_TERRAIN_LAND = "plains"
-DEFAULT_TERRAIN_OCEAN = "deep_ocean"
-DEFAULT_TERRAIN_LAKE = "lakes"
 
 # Console message colors
 CONSOLE_COMMAND_COLOR = "#cf1374"
@@ -109,7 +128,7 @@ GUARDRAILS = True
 
 # Others
 GITHUB_URL = "https://github.com/Thomas-Holtvedt/opengs-maptool"
-CONSOLE_HELP_URL = f"{GITHUB_URL}/blob/main/docs/console_guide.md"
+CONSOLE_HELP_URL = f"{GITHUB_URL}/tree/v{VERSION}/docs/console_guide.md"
 DISCORD_URL = "https://discord.gg/6pRc9f6g6S"
 
 # Logging Configuration
@@ -127,6 +146,16 @@ LOG_CATEGORIES: dict[str, LoggerCategoryConfiguration] = {
     "task_progress": LoggerCategoryConfiguration(
         prefix="[Task Progress]",
         level=LoggingLevel.DEBUG,
+        enabled=True,
+    ),
+    "export": LoggerCategoryConfiguration(
+        prefix="[Export]",
+        level=LoggingLevel.ERROR,
+        enabled=True,
+    ),
+    "command": LoggerCategoryConfiguration(
+        prefix="[Command]",
+        level=LoggingLevel.ERROR,
         enabled=True,
     ),
 }

@@ -1,7 +1,10 @@
 from io import BytesIO
 import json
+from typing import Any
 import numpy as np
 from opengs_maptool.models.project import Project
+import opengs_maptool.config as config
+import opengs_maptool.logic.datastructure as ds
 from PIL import Image
 import zipfile
 
@@ -12,7 +15,7 @@ class ProjectService:
         """
         Create a new empty project.
         """
-        project = Project()        
+        project = Project()
         return project
 
 
@@ -43,17 +46,49 @@ class ProjectService:
             project.province_image = self._load_image_from_zip(zip, "province.png")
 
             # Load data
-            project.territory_data = self._load_data_from_zip(zip, "territory_data.json")
-            project.province_data = self._load_data_from_zip(zip, "province_data.json")
+            territory_data_json = self._load_data_from_zip(zip, "territory_data.json")
+            province_data_json = self._load_data_from_zip(zip, "province_data.json")
+
+            if territory_data_json is not None:
+                project.territory_data = [ds.RegionMetadata.deserialize_from_full_json(m) for m in territory_data_json]
+            else:
+                project.territory_data = None
+
+            if province_data_json is not None:
+                project.province_data = [ds.RegionMetadata.deserialize_from_full_json(m) for m in province_data_json]
+            else:
+                project.province_data = None
 
             # Load metadata
             project.territory_pmap = self._load_territory_pmap_from_zip(zip)
             project.cached_masks = self._load_cached_masks_from_zip(zip)
 
+            # Load settings (if exists)
+            if zipfile.Path(zip, "settings.json").exists():
+                settings = json.loads(zip.read("settings.json"))
+
+                if settings.get("land_color"):
+                    project.land_color = tuple(settings.get("land_color"))
+
+                if settings.get("ocean_color"):
+                    project.ocean_color = tuple(settings.get("ocean_color"))
+
+                if settings.get("lake_color"):
+                    project.lake_color = tuple(settings.get("lake_color"))
+
+                if settings.get("land_terrains"):
+                    project.land_terrains = {k: tuple(v) for k, v in settings.get("land_terrains").items()}
+
+                if settings.get("naval_terrains"):
+                    project.naval_terrains = {k: tuple(v) for k, v in settings.get("naval_terrains").items()}
+
+                if settings.get("lake_terrains"):
+                    project.lake_terrains = {k: tuple(v) for k, v in settings.get("lake_terrains").items()}
+
             return project
 
 
-    def save(self, project: Project, path: str):
+    def save(self, project: Project, path: str) -> None:
         """
         Save a project to disk (GSMAP file or ZIP)
 
@@ -81,27 +116,36 @@ class ProjectService:
             self._save_image_in_zip(zip, project.province_image, "province.png")
 
             # Save map data
-            self._save_data_in_zip(zip, project.territory_data, "territory_data.json")
-            self._save_data_in_zip(zip, project.province_data, "province_data.json")
+            if project.territory_data is not None:
+                territory_data_json = [m.serialize_full_json() for m in project.territory_data]
+                self._save_data_in_zip(zip, territory_data_json, "territory_data.json")
+
+
+            if project.province_data is not None:
+                province_data_json = [m.serialize_full_json() for m in project.province_data]
+                self._save_data_in_zip(zip, province_data_json, "province_data.json")
 
             # Save metadata
-            if project.territory_pmap is not None:
-                buffer = BytesIO()
+            self._save_territory_pmap_in_zip(zip, project.territory_pmap)
+            self._save_cached_masks_in_zip(zip, project.cached_masks)
 
-                np.save(buffer, project.territory_pmap)
-                zip.writestr("metadata/territory_pmap.npy", buffer.getvalue())
+            # Save settings
+            settings = {
+                "land_color": project.land_color,
+                "ocean_color": project.ocean_color,
+                "lake_color": project.lake_color,
+                "land_terrains": {k: list(v) for k, v in project.land_terrains.items()},
+                "naval_terrains": {k: list(v) for k, v in project.naval_terrains.items()},
+                "lake_terrains": {k: list(v) for k, v in project.lake_terrains.items()}
+            }
 
-            if project.cached_masks is not None:
-                buffer = BytesIO()
+            zip.writestr("settings.json", json.dumps(settings, indent=4))
 
-                np.savez(buffer, **project.cached_masks)
-                zip.writestr("metadata/cached_masks.npz", buffer.getvalue())
-            
-            # Update dirty indicator
+            # Update dirty indicator, project controller should send update signals after this
             project.modified = False
 
 
-    def _load_image_from_zip(self, zip, filename) -> Image:
+    def _load_image_from_zip(self, zip: zipfile.ZipFile, filename: str) -> Image:
         """
         Private method for loading an image contained in a GSMAP or ZIP file
 
@@ -119,7 +163,7 @@ class ProjectService:
         ).copy()
 
 
-    def _load_data_from_zip(self, zip, filename) -> dict:
+    def _load_data_from_zip(self, zip: zipfile.ZipFile, filename: str) -> list[dict[str, Any]] | None:
         """
         Private method for loading a JSON file contained in a GSMAP or ZIP file
 
@@ -131,13 +175,13 @@ class ProjectService:
 
         except KeyError:
             return None
-        
+
         return json.load(
             BytesIO(json_data)
         )
 
 
-    def _load_territory_pmap_from_zip(self, zip) -> np.ndarray:
+    def _load_territory_pmap_from_zip(self, zip: zipfile.ZipFile) -> ds.RegionPixelMap | None:
         """
         Private method to load 'territory_pmap.npy' file contained in a GSMAP or ZIP file
 
@@ -145,14 +189,14 @@ class ProjectService:
         """
         try:
             territory_pmap_data = zip.read("metadata/territory_pmap.npy")
-        
+
         except KeyError:
             return None
 
         return np.load(BytesIO(territory_pmap_data))
 
 
-    def _load_cached_masks_from_zip(self, zip) -> dict:
+    def _load_cached_masks_from_zip(self, zip: zipfile.ZipFile) -> ds.Masks | None:
         """
         Private method to load 'cached_masks.npz' file contained in a GSMAP or ZIP file
 
@@ -161,14 +205,16 @@ class ProjectService:
         try:
             cached_masks_data = zip.read("metadata/cached_masks.npz")
             extracted_cached_masks = np.load(BytesIO(cached_masks_data))
-            
+
         except KeyError:
             return None
 
-        return {key: extracted_cached_masks[key] for key in extracted_cached_masks.files}
+        return ds.Masks.deserialize_from_json(
+            {key: extracted_cached_masks[key] for key in extracted_cached_masks.files}
+        )
 
 
-    def _save_image_in_zip(self, zip, image, filename):
+    def _save_image_in_zip(self, zip: zipfile.ZipFile, image: Image.Image, filename: str) -> None:
         """
         Private method for saving an image to a GSMAP or ZIP file.
 
@@ -178,22 +224,47 @@ class ProjectService:
         """
         if image == None:
             return
-        
+
         buffer = BytesIO()
 
         image.save(buffer, format="PNG")
         zip.writestr("images/" + filename, buffer.getvalue())
 
 
-    def _save_data_in_zip(self, zip, data, filename):
+    def _save_data_in_zip(self, zip: zipfile.ZipFile, data: list[dict[str, Any]], filename: str) -> None:
         """
-        Private method for saving data (dictionary) in JSON format to a GSMAP or ZIP file.
+        Private method for saving data (list of dictionary) in JSON format to a GSMAP or ZIP file.
 
         @param zip: The GSMAP or ZIP file
         @param image: The data
         @param filename: The file name (example: province_data.json)
         """
-        if data == None:
-            return
-        
         zip.writestr("data/" + filename, json.dumps(data, indent=4))
+
+
+    def _save_territory_pmap_in_zip(self, zip: zipfile.ZipFile, territory_pmap: ds.RegionPixelMap | None) -> None:
+        """
+        Private method for saving 'territory_pmap.npy' file to a GSMAP or ZIP file.
+
+        @param zip: The GSMAP or ZIP file
+        @param territory_pmap: The territory pmap
+        """
+        if territory_pmap is not None:
+            buffer = BytesIO()
+
+            np.save(buffer, territory_pmap)
+            zip.writestr("metadata/territory_pmap.npy", buffer.getvalue())
+
+
+    def _save_cached_masks_in_zip(self, zip: zipfile.ZipFile, cached_masks: ds.Masks | None) -> None:
+        """
+        Private method for saving 'cached_masks.npz' file to a GSMAP or ZIP file.
+
+        @param zip: The GSMAP or ZIP file
+        @param cached_masks: The cached masks
+        """
+        if cached_masks is not None:
+            buffer = BytesIO()
+
+            np.savez(buffer, **cached_masks.serialize_to_json())
+            zip.writestr("metadata/cached_masks.npz", buffer.getvalue())
