@@ -4,6 +4,28 @@
 
 Append `-h` or `--help` to any command to display its built-in help in the console.
 
+## Border
+
+### `border.style.set`
+
+Sets the border style used when generating territories and provinces.
+
+**Usage**
+
+```text
+border.style.set <style>
+```
+
+**Arguments**
+
+#### `<style>`
+
+- Type: `str`
+- Required positional argument
+- Description: Border style: 'single_octave' (classic, default) or 'fractal'.
+
+---
+
 ## Boundary
 
 ### `boundary.image.import`
