@@ -78,12 +78,9 @@ jobs:
           - os: ubuntu-22.04
             label: Linux
             asset: OpenGS-MapTool-linux-x86_64.tar.gz
-          # Apple Silicon only. The macos-13 Intel runners are being retired
-          # and jobs sent to them sit queued forever, which blocks the release.
-          # Intel Mac users can still run from source.
-          - os: macos-14
-            label: macOS (Apple Silicon)
-            asset: OpenGS-MapTool-macos-arm64.zip
+          # macOS leg dropped on this fork branch only: the macOS runner label is
+          # not available in this environment, and one failing matrix leg skips
+          # the release job. macOS users can run from source.
     steps:
       - uses: actions/checkout@v4
 
